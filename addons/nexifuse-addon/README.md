@@ -68,6 +68,13 @@ visible.
 Not tested against a live production Hub - the NexiFuse preview is local with
 synthetic data.
 
+## Reproduce the NexiFuse permission test
+
+The [HPEC trial kit](tests/hpec/README.md) exercises all four MCP tools with
+isolated synthetic identities. Start with ten local cases. The guide also
+covers testing two native companions before a staged HPEC run. The kit is
+separate from the packaged renderer.
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE). The NexiFuse SDK, CLI, MCP server and agent
