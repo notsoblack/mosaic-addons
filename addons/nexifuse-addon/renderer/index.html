@@ -51,6 +51,17 @@
           </div>
 
           <div class="row">
+            <label class="field">
+              Signs through
+              <select id="signServer"></select>
+            </label>
+            <label class="field grow">
+              Expected signer DID
+              <input id="signDid" spellcheck="false" autocomplete="off" placeholder="did:nxid:… of this companion's agent" />
+            </label>
+          </div>
+
+          <div class="row">
             <label class="field grow">
               Subject DID
               <input id="subject" spellcheck="false" autocomplete="off" placeholder="did:nxid:…" />
@@ -190,6 +201,8 @@
             <li>Seed a local workspace with synthetic data: <code>nxf demo</code> (writes to <code>~/.nexifuse</code>).</li>
             <li>Add the server in <strong>Configuration → MCP</strong> with the config below, then connect it.</li>
             <li>Reload this tab. The connection strip turns green when the four NexiFuse tools are visible.</li>
+            <li>Pick that server under Signs through, and paste its signer DID: the <code>identity</code> line of <code>NEXIFUSE_HOME=&lt;folder&gt; nxf whoami</code>.</li>
+            <li>For another companion, add another server under a new name, with its own folder and its own agent. <code>nxf demo</code> always makes the same agent, so use <code>prepare.mjs</code> from the trial kit (<code>tests/hpec</code> in mosaic-addons, see its README); it prints the config and the <code>actor</code> DID.</li>
           </ol>
           <pre class="code-block">{
   "mcpServers": {

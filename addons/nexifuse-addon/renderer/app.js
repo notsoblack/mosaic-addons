@@ -15,10 +15,9 @@
     ctx: null,
     agents: [],
     servers: [],
-    nxfServer: null,
-    nxfTools: [],
+    nxfServers: [],
+    bindings: new Map(),
     receipts: [],
-    lastCompanion: null,
   };
 
   // ---------------------------------------------------------------------------
@@ -111,31 +110,137 @@
     }
   }
 
-  async function callNxf(tool, args) {
-    if (!state.nxfServer) {
-      throw new Error("NexiFuse MCP server is not connected. See Setup below.");
+  async function callNxf(server, tool, args) {
+    if (!state.nxfServers.includes(server)) {
+      throw new Error("That NexiFuse MCP server is not connected. See Setup below.");
     }
-    const result = await api.mcp.callTool(state.nxfServer, `nexifuse.${tool}`, args || {});
+    const result = await api.mcp.callTool(server, `nexifuse.${tool}`, args || {});
     return unwrapToolResult(result);
   }
 
   async function discover() {
     state.servers = await api.mcp.listServers();
-    state.nxfServer = null;
-    state.nxfTools = [];
+    state.nxfServers = [];
     for (const server of state.servers) {
       if (server.connected === false) continue;
       try {
         const tools = await api.mcp.listTools(server.id);
         if ((tools || []).some((tool) => tool && tool.name === "nexifuse.verify")) {
-          state.nxfServer = server.id;
-          state.nxfTools = tools;
-          return;
+          state.nxfServers.push(server.id);
         }
       } catch {
         // A server that cannot list tools is simply not the NexiFuse one.
       }
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // One signing server and one expected signer per companion. The server decides who
+  // signs, so the companion must pick the server, and the receipt must prove it.
+  // ---------------------------------------------------------------------------
+
+  function pickedCompanion() {
+    return state.agents.find((agent) => String(agent.id) === $("companion").value) || null;
+  }
+
+  function signerFor(companion) {
+    const server = $("signServer").value;
+    const did = $("signDid").value.trim();
+    if (!companion) throw new Error("Pick a companion first.");
+    if (!server) throw new Error(`Choose a server for ${companion.name}.`);
+    if (!state.nxfServers.includes(server)) {
+      throw new Error(`This companion's identity server (${server}) is offline. Nothing was sent.`);
+    }
+    if (!did) throw new Error(`Paste the expected signer DID for ${companion.name}.`);
+    refuseShared(companion, { server, did });
+    return { server, did };
+  }
+
+  function refuseShared(companion, signer) {
+    for (const agent of state.agents) {
+      const other = state.bindings.get(String(agent.id));
+      if (other && agent.id !== companion.id && (other.server === signer.server || other.did === signer.did)) {
+        throw new Error(`${agent.name} already signs with that server or DID. Each companion needs its own. To free it, pick ${agent.name}, choose any server, then "choose a server".`);
+      }
+    }
+  }
+
+  async function saveBindings() {
+    try {
+      await api.files.write("bindings.json", JSON.stringify(Object.fromEntries(state.bindings), null, 2));
+    } catch (err) {
+      toast(`Could not save the companion's signer: ${errMessage(err)}`, "error");
+    }
+  }
+
+  // Bindings come from a file, so keep only complete entries.
+  async function loadBindings() {
+    try {
+      const saved = Object.entries(JSON.parse(await api.files.read("bindings.json")) || {});
+      return new Map(saved.filter(([, signer]) => signer && signer.server && signer.did));
+    } catch {
+      return new Map();
+    }
+  }
+
+  async function checkSigner(attestation, signer, companion) {
+    const actor = attestation && attestation.actor && attestation.actor.did;
+    if (actor !== signer.did) {
+      throw new Error(`Wrong signer: ${companion.name} should sign as ${shortDid(signer.did)}, the receipt says ${shortDid(actor)}. Not recorded.`);
+    }
+    const verdict = await callNxf(signer.server, "verify", { attestation }).catch((err) => {
+      throw new Error(`The server signed a receipt, but checking it failed: ${errMessage(err)}. Not recorded.`);
+    });
+    if (!verdict || verdict.ok !== true) throw new Error("The receipt did not verify. Not recorded.");
+    refuseShared(companion, signer); // again: another companion may have been bound during the calls
+    state.bindings.set(String(companion.id), signer);
+    saveBindings(); // not awaited: a failed save must show after the success message
+  }
+
+  function clearAnswers() {
+    $("consentOut").replaceChildren();
+    $("handleOut").replaceChildren();
+  }
+
+  function showSigner() {
+    const saved = state.bindings.get($("companion").value) || { server: "", did: "" };
+    $("signServer").replaceChildren(
+      h("option", { value: "" }, "Pick an identity"),
+      ...state.nxfServers.map((id) => h("option", { value: id }, id)),
+      ...(saved.server && !state.nxfServers.includes(saved.server)
+        ? [h("option", { value: saved.server }, `${saved.server} (offline)`)]
+        : []),
+    );
+    $("signServer").value = saved.server;
+    $("signDid").value = saved.did;
+    clearAnswers(); // they were for the companion picked before
+  }
+
+  // Picking a server binds it to this companion; the empty option frees it.
+  async function onServerChange() {
+    clearAnswers();
+    const companionId = $("companion").value;
+    const server = $("signServer").value;
+    const taken = [...state.bindings.entries()].find(
+      ([id, signer]) => id !== companionId && server && signer && signer.server === server,
+    );
+    if (taken) {
+      const other = state.agents.find((agent) => String(agent.id) === taken[0]);
+      toast(`${other ? other.name : taken[0]} already signs with that server.`, "error");
+      $("signServer").value = (state.bindings.get(companionId) || {}).server || "";
+      return;
+    }
+    if (server) {
+      const did = $("signDid").value.trim();
+      if (did) {
+        state.bindings.set(companionId, { server, did });
+        await saveBindings();
+      }
+      return;
+    }
+    if (!state.bindings.delete(companionId)) return;
+    $("signDid").value = "";
+    await saveBindings();
   }
 
   // ---------------------------------------------------------------------------
@@ -167,10 +272,10 @@
   function renderConnection() {
     const box = $("connection");
     box.replaceChildren();
-    if (state.nxfServer) {
+    if (state.nxfServers.length) {
       box.append(
         h("span", { class: "dot ok" }),
-        h("span", {}, h("strong", {}, "NexiFuse connected"), ` · ${state.nxfServer} · ${state.nxfTools.length} tools`),
+        h("span", {}, h("strong", {}, "NexiFuse connected"), ` · ${state.nxfServers.length} identity server${state.nxfServers.length === 1 ? "" : "s"} · ${state.nxfServers.join(", ")}`),
       );
     } else {
       box.append(
@@ -200,6 +305,7 @@
       const label = agent.model ? `${agent.name} · ${agent.model}` : agent.name;
       select.append(h("option", { value: String(agent.id) }, label));
     }
+    showSigner();
   }
 
   function renderConsent(result) {
@@ -302,7 +408,7 @@
         onclick: () =>
           busy(verifyBtn, async () => {
             try {
-              const verdict = await callNxf("verify", { attestation });
+              const verdict = await callNxf(receipt.server || state.nxfServers[0], "verify", { attestation });
               renderVerdict(verdictBox, verdict);
             } catch (err) {
               toast(errMessage(err), "error");
@@ -355,7 +461,8 @@
       h(
         "div",
         { class: "receipt-meta" },
-        h("span", {}, "companion: ", h("strong", {}, (receipt.companion && receipt.companion.name) || "unassigned")),
+        h("span", {}, "companion: ", h("strong", {}, (receipt.companion && receipt.companion.name) || "unassigned"), receipt.server ? null : " (signer not checked)"),
+        h("span", {}, "identity: ", h("code", {}, receipt.server || "unchecked")),
         h("span", {}, "actor: ", h("code", {}, shortDid(attestation.actor && attestation.actor.did))),
         h("span", {}, "receipt: ", h("code", {}, attestation.id || receipt.id)),
       ),
@@ -400,11 +507,12 @@
     return { subject, drawId, purpose, recordType, scope, task, companion };
   }
 
-  function buildBrief(delegation) {
+  function buildBrief(delegation, signer) {
     const companion = (delegation.companion && delegation.companion.name) || "companion";
     return [
       "Delegation brief · NexiFuse",
       `Companion: ${companion}`,
+      `NexiFuse server: ${signer.server} only. Every receipt must be signed by ${signer.did}.`,
       `Task: ${delegation.task || "(no task text)"}`,
       "",
       `Record: drawId ${delegation.drawId}${delegation.recordType ? ` (${delegation.recordType})` : ""}`,
@@ -528,12 +636,13 @@
 
   async function onConsent() {
     const delegation = readDelegation();
-    const result = await callNxf("check_consent", {
+    const result = await callNxf(signerFor(delegation.companion).server, "check_consent", {
       subject: delegation.subject,
       drawId: delegation.drawId,
       purpose: delegation.purpose,
       scope: delegation.scope,
     });
+    if (pickedCompanion() !== delegation.companion) return result; // switched while waiting
     renderConsent(result);
     if (result && result.allowed) toast("Consent allows this scope.", "ok");
     else toast("Consent denied - the companion must stop.", "error");
@@ -542,7 +651,8 @@
 
   async function onRequest() {
     const delegation = readDelegation();
-    const result = await callNxf("request_access", {
+    const signer = signerFor(delegation.companion);
+    const result = await callNxf(signer.server, "request_access", {
       subject: delegation.subject,
       drawId: delegation.drawId,
       purpose: delegation.purpose,
@@ -550,11 +660,12 @@
       ...(delegation.recordType ? { recordType: delegation.recordType } : {}),
     });
     if (!result || !result.attestation) throw new Error("The NexiFuse server returned no attestation.");
+    await checkSigner(result.attestation, signer, delegation.companion);
 
-    state.lastCompanion = delegation.companion;
-    renderHandle(result.recordHandle);
+    if (pickedCompanion() === delegation.companion) renderHandle(result.recordHandle);
     addReceipt({
       kind: "access",
+      server: signer.server,
       attestation: result.attestation,
       companion: delegation.companion,
       task: delegation.task,
@@ -570,7 +681,7 @@
 
   async function onCopyBrief() {
     const delegation = readDelegation();
-    const brief = buildBrief(delegation);
+    const brief = buildBrief(delegation, signerFor(delegation.companion));
     const copied = await copyText(brief);
     const out = $("briefOut");
     out.textContent = brief;
@@ -602,7 +713,9 @@
       throw new Error("Inputs commitment must look like kc:<64 hex> or sha256:<64 hex>.");
     }
 
-    const attestation = await callNxf("attest_action", {
+    const companion = pickedCompanion();
+    const signer = signerFor(companion);
+    const attestation = await callNxf(signer.server, "attest_action", {
       action,
       drawId,
       purpose,
@@ -611,10 +724,12 @@
       ...(scope.length ? { scope } : {}),
     });
 
+    await checkSigner(attestation, signer, companion);
     addReceipt({
       kind: "action",
+      server: signer.server,
       attestation,
-      companion: state.lastCompanion,
+      companion,
       task: $("task").value.trim(),
       purpose,
       drawId,
@@ -632,7 +747,7 @@
     } catch {
       throw new Error("That is not valid JSON.");
     }
-    const verdict = await callNxf("verify", { attestation });
+    const verdict = await callNxf($("signServer").value || state.nxfServers[0], "verify", { attestation });
     renderVerdict($("verifyOut"), verdict);
     toast(verdict && verdict.ok ? "Attestation verified." : "Attestation did not verify.", verdict && verdict.ok ? "ok" : "error");
   }
@@ -642,6 +757,8 @@
   // ---------------------------------------------------------------------------
 
   function wire() {
+    $("companion").addEventListener("change", showSigner);
+    $("signServer").addEventListener("change", onServerChange);
     $("btnConsent").addEventListener("click", (event) =>
       busy(event.currentTarget, async () => {
         try {
@@ -715,10 +832,11 @@
     state.agents = Array.isArray(agents) ? agents : [];
     state.receipts = receipts;
 
+    state.bindings = await loadBindings();
+
     await discover().catch(() => {
       state.servers = [];
-      state.nxfServer = null;
-      state.nxfTools = [];
+      state.nxfServers = [];
     });
 
     renderAgents();
