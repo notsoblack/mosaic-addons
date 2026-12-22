@@ -16,6 +16,20 @@ record bytes.
    is a record *handle* plus an Attestation proving the access was
    authenticated, consented, minimized and logged. A generated brief tells the
    companion to go through NexiFuse rather than around it.
+
+### Companion identity binding
+
+Each connected NexiFuse MCP server is one authenticated identity (one
+`NEXIFUSE_HOME` workspace). The **MCP identity** selector next to the companion
+picker binds a companion to exactly one of them; the binding is persisted in
+the add-on's `data/bindings.json`, and every call for that companion - consent,
+access, attestation, and re-verification of its receipts - is routed through
+the bound server. Receipts record the identity that issued them, and
+verification of a receipt always goes back through its issuing identity.
+
+This is a transport-level split: it guarantees each companion's tool calls use
+one workspace's signing key, but it is not an OS-authenticated boundary - the
+mapping is add-on state, and MosAIc itself has no per-companion MCP identity.
 2. **Attest the work** - bind a derived action to a commitment of its exact
    inputs without revealing them. SHA-256 is computed locally in the page, or a
    keyed commitment (`kc:`) from the operator can be pasted.
