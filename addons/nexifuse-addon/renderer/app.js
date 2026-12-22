@@ -15,15 +15,9 @@
     ctx: null,
     agents: [],
     servers: [],
-    // Every connected server exposing the NexiFuse tools is one authenticated
-    // identity (one NEXIFUSE_HOME workspace). A companion is bound to one.
     nxfServers: [],
-    nxfServer: null,
-    nxfTools: [],
-    bindings: {},
+    bindings: new Map(),
     receipts: [],
-    lastCompanion: null,
-    lastServerId: null,
   };
 
   // ---------------------------------------------------------------------------
@@ -116,12 +110,11 @@
     }
   }
 
-  async function callNxf(tool, args, serverId) {
-    const target = serverId || state.nxfServer;
-    if (!target) {
-      throw new Error("NexiFuse MCP server is not connected. See Setup below.");
+  async function callNxf(server, tool, args) {
+    if (!state.nxfServers.includes(server)) {
+      throw new Error("That NexiFuse MCP server is not connected. See Setup below.");
     }
-    const result = await api.mcp.callTool(target, `nexifuse.${tool}`, args || {});
+    const result = await api.mcp.callTool(server, `nexifuse.${tool}`, args || {});
     return unwrapToolResult(result);
   }
 
@@ -133,26 +126,91 @@
       try {
         const tools = await api.mcp.listTools(server.id);
         if ((tools || []).some((tool) => tool && tool.name === "nexifuse.verify")) {
-          state.nxfServers.push({ id: server.id, name: server.name || server.id, tools });
+          state.nxfServers.push(server.id);
         }
       } catch {
         // A server that cannot list tools is simply not the NexiFuse one.
       }
     }
-    state.nxfServer = state.nxfServers.length ? state.nxfServers[0].id : null;
-    state.nxfTools = state.nxfServers.length ? state.nxfServers[0].tools : [];
   }
 
-  /** The one identity server a companion's calls are routed through. */
-  function serverForCompanion(companionId) {
-    const bound = companionId != null && companionId !== "" ? state.bindings[String(companionId)] : null;
-    if (bound && state.nxfServers.some((server) => server.id === bound)) return bound;
-    return state.nxfServer;
+  // ---------------------------------------------------------------------------
+  // One signing server and one expected signer per companion. The server decides who
+  // signs, so the companion must pick the server, and the receipt must prove it.
+  // ---------------------------------------------------------------------------
+
+  function pickedCompanion() {
+    return state.agents.find((agent) => String(agent.id) === $("companion").value) || null;
   }
 
-  function serverLabel(serverId) {
-    const server = state.nxfServers.find((item) => item.id === serverId);
-    return server ? server.name : serverId || "none";
+  function signerFor(companion) {
+    const server = $("signServer").value;
+    const did = $("signDid").value.trim();
+    if (!companion) throw new Error("Pick a companion first.");
+    if (!server || !did) throw new Error(`Choose the server and the expected signer DID for ${companion.name}.`);
+    refuseShared(companion, { server, did });
+    return { server, did };
+  }
+
+  function refuseShared(companion, signer) {
+    for (const agent of state.agents) {
+      const other = state.bindings.get(String(agent.id));
+      if (other && agent.id !== companion.id && (other.server === signer.server || other.did === signer.did)) {
+        throw new Error(`${agent.name} already signs with that server or DID. Each companion needs its own. To free it, pick ${agent.name}, choose any server, then "choose a server".`);
+      }
+    }
+  }
+
+  async function saveBindings() {
+    try {
+      await api.files.write("bindings.json", JSON.stringify(Object.fromEntries(state.bindings), null, 2));
+    } catch (err) {
+      toast(`Could not save the companion's signer: ${errMessage(err)}`, "error");
+    }
+  }
+
+  // Bindings come from a file, so keep only complete entries.
+  async function loadBindings() {
+    try {
+      const saved = Object.entries(JSON.parse(await api.files.read("bindings.json")) || {});
+      return new Map(saved.filter(([, signer]) => signer && signer.server && signer.did));
+    } catch {
+      return new Map();
+    }
+  }
+
+  async function checkSigner(attestation, signer, companion) {
+    const actor = attestation && attestation.actor && attestation.actor.did;
+    if (actor !== signer.did) {
+      throw new Error(`Wrong signer: ${companion.name} should sign as ${shortDid(signer.did)}, the receipt says ${shortDid(actor)}. Not recorded.`);
+    }
+    const verdict = await callNxf(signer.server, "verify", { attestation }).catch((err) => {
+      throw new Error(`The server signed a receipt, but checking it failed: ${errMessage(err)}. Not recorded.`);
+    });
+    if (!verdict || verdict.ok !== true) throw new Error("The receipt did not verify. Not recorded.");
+    refuseShared(companion, signer); // again: another companion may have been bound during the calls
+    state.bindings.set(String(companion.id), signer);
+    saveBindings(); // not awaited: a failed save must show after the success message
+  }
+
+  function clearAnswers() {
+    $("consentOut").replaceChildren();
+    $("handleOut").replaceChildren();
+  }
+
+  function showSigner() {
+    const saved = state.bindings.get($("companion").value) || { server: "", did: "" };
+    $("signServer").value = saved.server;
+    $("signDid").value = saved.did;
+    clearAnswers(); // they were for the companion picked before
+  }
+
+  // Choosing "choose a server" frees this companion's server and DID for another one.
+  async function onServerChange() {
+    clearAnswers();
+    if ($("signServer").value || !state.bindings.delete($("companion").value)) return;
+    $("signDid").value = "";
+    await saveBindings();
   }
 
   // ---------------------------------------------------------------------------
@@ -177,25 +235,6 @@
     }
   }
 
-  /** companion id -> NexiFuse MCP server id (one authenticated identity each). */
-  async function loadBindings() {
-    try {
-      const raw = await api.files.read("bindings.json");
-      const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-    } catch {
-      return {};
-    }
-  }
-
-  async function saveBindings() {
-    try {
-      await api.files.write("bindings.json", JSON.stringify(state.bindings, null, 2));
-    } catch (err) {
-      toast(`Could not save identity bindings: ${errMessage(err)}`, "error");
-    }
-  }
-
   // ---------------------------------------------------------------------------
   // Rendering
   // ---------------------------------------------------------------------------
@@ -204,16 +243,9 @@
     const box = $("connection");
     box.replaceChildren();
     if (state.nxfServers.length) {
-      const names = state.nxfServers.map((server) => server.name).join(", ");
-      const toolCount = state.nxfServers[0].tools.length;
       box.append(
         h("span", { class: "dot ok" }),
-        h(
-          "span",
-          {},
-          h("strong", {}, "NexiFuse connected"),
-          ` · ${state.nxfServers.length} identit${state.nxfServers.length === 1 ? "y" : "ies"} · ${names} · ${toolCount} tools`,
-        ),
+        h("span", {}, h("strong", {}, "NexiFuse connected"), ` · ${state.nxfServers.length} identity server${state.nxfServers.length === 1 ? "" : "s"} · ${state.nxfServers.join(", ")}`),
       );
     } else {
       box.append(
@@ -243,22 +275,11 @@
       const label = agent.model ? `${agent.name} · ${agent.model}` : agent.name;
       select.append(h("option", { value: String(agent.id) }, label));
     }
-  }
-
-  /** Identity server picker: shows (and edits) the companion's binding. */
-  function renderIdentitySelect() {
-    const select = $("companionServer");
-    select.replaceChildren();
-    if (!state.nxfServers.length) {
-      select.append(h("option", { value: "" }, "No NexiFuse identity server"));
-      select.disabled = true;
-      return;
-    }
-    select.disabled = false;
-    for (const server of state.nxfServers) {
-      select.append(h("option", { value: server.id }, server.name));
-    }
-    select.value = serverForCompanion($("companion").value) || state.nxfServers[0].id;
+    $("signServer").replaceChildren(
+      h("option", { value: "" }, "choose a server"),
+      ...state.nxfServers.map((id) => h("option", { value: id }, id)),
+    );
+    showSigner();
   }
 
   function renderConsent(result) {
@@ -361,7 +382,7 @@
         onclick: () =>
           busy(verifyBtn, async () => {
             try {
-              const verdict = await callNxf("verify", { attestation }, receipt.serverId);
+              const verdict = await callNxf(receipt.server || state.nxfServers[0], "verify", { attestation });
               renderVerdict(verdictBox, verdict);
             } catch (err) {
               toast(errMessage(err), "error");
@@ -414,8 +435,8 @@
       h(
         "div",
         { class: "receipt-meta" },
-        h("span", {}, "companion: ", h("strong", {}, (receipt.companion && receipt.companion.name) || "unassigned")),
-        h("span", {}, "identity: ", h("code", {}, serverLabel(receipt.serverId))),
+        h("span", {}, "companion: ", h("strong", {}, (receipt.companion && receipt.companion.name) || "unassigned"), receipt.server ? null : " (signer not checked)"),
+        h("span", {}, "identity: ", h("code", {}, receipt.server || "unchecked")),
         h("span", {}, "actor: ", h("code", {}, shortDid(attestation.actor && attestation.actor.did))),
         h("span", {}, "receipt: ", h("code", {}, attestation.id || receipt.id)),
       ),
@@ -457,16 +478,15 @@
     if (!Number.isInteger(drawId) || drawId <= 0) throw new Error("Draw ID must be a positive integer.");
     if (!scope.length) throw new Error("Scope needs at least one FHIR resource type (e.g. Observation).");
 
-    const serverId = serverForCompanion(companion ? companion.id : null);
-    return { subject, drawId, purpose, recordType, scope, task, companion, serverId };
+    return { subject, drawId, purpose, recordType, scope, task, companion };
   }
 
-  function buildBrief(delegation) {
+  function buildBrief(delegation, signer) {
     const companion = (delegation.companion && delegation.companion.name) || "companion";
     return [
       "Delegation brief · NexiFuse",
       `Companion: ${companion}`,
-      `MCP identity: ${serverLabel(delegation.serverId)} (this companion's calls sign as that workspace)`,
+      `NexiFuse server: ${signer.server} only. Every receipt must be signed by ${signer.did}.`,
       `Task: ${delegation.task || "(no task text)"}`,
       "",
       `Record: drawId ${delegation.drawId}${delegation.recordType ? ` (${delegation.recordType})` : ""}`,
@@ -590,16 +610,13 @@
 
   async function onConsent() {
     const delegation = readDelegation();
-    const result = await callNxf(
-      "check_consent",
-      {
-        subject: delegation.subject,
-        drawId: delegation.drawId,
-        purpose: delegation.purpose,
-        scope: delegation.scope,
-      },
-      delegation.serverId,
-    );
+    const result = await callNxf(signerFor(delegation.companion).server, "check_consent", {
+      subject: delegation.subject,
+      drawId: delegation.drawId,
+      purpose: delegation.purpose,
+      scope: delegation.scope,
+    });
+    if (pickedCompanion() !== delegation.companion) return result; // switched while waiting
     renderConsent(result);
     if (result && result.allowed) toast("Consent allows this scope.", "ok");
     else toast("Consent denied - the companion must stop.", "error");
@@ -608,27 +625,23 @@
 
   async function onRequest() {
     const delegation = readDelegation();
-    const result = await callNxf(
-      "request_access",
-      {
-        subject: delegation.subject,
-        drawId: delegation.drawId,
-        purpose: delegation.purpose,
-        scope: delegation.scope,
-        ...(delegation.recordType ? { recordType: delegation.recordType } : {}),
-      },
-      delegation.serverId,
-    );
+    const signer = signerFor(delegation.companion);
+    const result = await callNxf(signer.server, "request_access", {
+      subject: delegation.subject,
+      drawId: delegation.drawId,
+      purpose: delegation.purpose,
+      scope: delegation.scope,
+      ...(delegation.recordType ? { recordType: delegation.recordType } : {}),
+    });
     if (!result || !result.attestation) throw new Error("The NexiFuse server returned no attestation.");
+    await checkSigner(result.attestation, signer, delegation.companion);
 
-    state.lastCompanion = delegation.companion;
-    state.lastServerId = delegation.serverId;
-    renderHandle(result.recordHandle);
+    if (pickedCompanion() === delegation.companion) renderHandle(result.recordHandle);
     addReceipt({
       kind: "access",
+      server: signer.server,
       attestation: result.attestation,
       companion: delegation.companion,
-      serverId: delegation.serverId,
       task: delegation.task,
       purpose: delegation.purpose,
       drawId: delegation.drawId,
@@ -642,7 +655,7 @@
 
   async function onCopyBrief() {
     const delegation = readDelegation();
-    const brief = buildBrief(delegation);
+    const brief = buildBrief(delegation, signerFor(delegation.companion));
     const copied = await copyText(brief);
     const out = $("briefOut");
     out.textContent = brief;
@@ -674,25 +687,23 @@
       throw new Error("Inputs commitment must look like kc:<64 hex> or sha256:<64 hex>.");
     }
 
-    const serverId = state.lastServerId || serverForCompanion(null);
-    const attestation = await callNxf(
-      "attest_action",
-      {
-        action,
-        drawId,
-        purpose,
-        inputsHash,
-        ...(subject ? { subject } : {}),
-        ...(scope.length ? { scope } : {}),
-      },
-      serverId,
-    );
+    const companion = pickedCompanion();
+    const signer = signerFor(companion);
+    const attestation = await callNxf(signer.server, "attest_action", {
+      action,
+      drawId,
+      purpose,
+      inputsHash,
+      ...(subject ? { subject } : {}),
+      ...(scope.length ? { scope } : {}),
+    });
 
+    await checkSigner(attestation, signer, companion);
     addReceipt({
       kind: "action",
+      server: signer.server,
       attestation,
-      companion: state.lastCompanion,
-      serverId,
+      companion,
       task: $("task").value.trim(),
       purpose,
       drawId,
@@ -710,7 +721,7 @@
     } catch {
       throw new Error("That is not valid JSON.");
     }
-    const verdict = await callNxf("verify", { attestation });
+    const verdict = await callNxf($("signServer").value || state.nxfServers[0], "verify", { attestation });
     renderVerdict($("verifyOut"), verdict);
     toast(verdict && verdict.ok ? "Attestation verified." : "Attestation did not verify.", verdict && verdict.ok ? "ok" : "error");
   }
@@ -720,19 +731,8 @@
   // ---------------------------------------------------------------------------
 
   function wire() {
-    $("companion").addEventListener("change", () => renderIdentitySelect());
-    $("companionServer").addEventListener("change", (event) =>
-      busy(event.currentTarget, async () => {
-        const companionId = $("companion").value;
-        if (!companionId) {
-          toast("Pick a companion first.", "error");
-          return;
-        }
-        state.bindings[companionId] = event.currentTarget.value;
-        await saveBindings();
-        toast(`Companion bound to ${serverLabel(event.currentTarget.value)} - its calls now sign as that identity.`, "ok");
-      }),
-    );
+    $("companion").addEventListener("change", showSigner);
+    $("signServer").addEventListener("change", onServerChange);
     $("btnConsent").addEventListener("click", (event) =>
       busy(event.currentTarget, async () => {
         try {
@@ -799,24 +799,21 @@
   async function boot() {
     state.ctx = await api.init();
 
-    const [agents, receipts, bindings] = await Promise.all([
+    const [agents, receipts] = await Promise.all([
       api.agents.list().catch(() => []),
       loadReceipts(),
-      loadBindings(),
     ]);
     state.agents = Array.isArray(agents) ? agents : [];
     state.receipts = receipts;
-    state.bindings = bindings;
+
+    state.bindings = await loadBindings();
 
     await discover().catch(() => {
       state.servers = [];
       state.nxfServers = [];
-      state.nxfServer = null;
-      state.nxfTools = [];
     });
 
     renderAgents();
-    renderIdentitySelect();
     renderConnection();
     renderReceipts();
     wire();

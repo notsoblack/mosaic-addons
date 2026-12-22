@@ -69,6 +69,18 @@ Configuration -> MCP:
 The connection strip in the tab turns green when the four `nexifuse.*` tools are
 visible.
 
+In the tab, pick that server under **Signs through** and paste its signer DID: the
+`identity` line of `NEXIFUSE_HOME=<folder> nxf whoami`. This page then won't record a
+receipt signed by anyone else. It covers this page only, not calls made in chat. It is
+a transport-level split, not an OS-authenticated boundary - MosAIc has no per-companion
+MCP identity, so the binding is enforced by this page.
+
+Each companion needs its own server entry, folder and agent. `nxf demo` always makes
+the same agent, so it serves one companion. For more, use Gem's trial kit in
+`addons/nexifuse-addon/tests/hpec` of mosaic-addons: run `npm ci --ignore-scripts` there, then
+`node prepare.mjs` once per companion. It prints the config and the `actor` DID; give
+each server entry its own name.
+
 ## Testing
 
 - The manifest was validated against the application's own validator.
