@@ -148,10 +148,11 @@
     const server = $("signServer").value;
     const did = $("signDid").value.trim();
     if (!companion) throw new Error("Pick a companion first.");
-    if (!server || !did) throw new Error(`Choose the server and the expected signer DID for ${companion.name}.`);
+    if (!server) throw new Error(`Choose a server for ${companion.name}.`);
     if (!state.nxfServers.includes(server)) {
-      throw new Error(`This companion's identity server (${server}) is not connected. Nothing was sent.`);
+      throw new Error(`This companion's identity server (${server}) is offline. Nothing was sent.`);
     }
+    if (!did) throw new Error(`Paste the expected signer DID for ${companion.name}.`);
     refuseShared(companion, { server, did });
     return { server, did };
   }
@@ -204,6 +205,13 @@
 
   function showSigner() {
     const saved = state.bindings.get($("companion").value) || { server: "", did: "" };
+    $("signServer").replaceChildren(
+      h("option", { value: "" }, "Pick an identity"),
+      ...state.nxfServers.map((id) => h("option", { value: id }, id)),
+      ...(saved.server && !state.nxfServers.includes(saved.server)
+        ? [h("option", { value: saved.server }, `${saved.server} (offline)`)]
+        : []),
+    );
     $("signServer").value = saved.server;
     $("signDid").value = saved.did;
     clearAnswers(); // they were for the companion picked before
@@ -298,14 +306,6 @@
       const label = agent.model ? `${agent.name} · ${agent.model}` : agent.name;
       select.append(h("option", { value: String(agent.id) }, label));
     }
-    const saved = state.bindings.get($("companion").value);
-    $("signServer").replaceChildren(
-      h("option", { value: "" }, "Pick an identity"),
-      ...state.nxfServers.map((id) => h("option", { value: id }, id)),
-      ...(saved && saved.server && !state.nxfServers.includes(saved.server)
-        ? [h("option", { value: saved.server }, `${saved.server} (not connected)`)]
-        : []),
-    );
     showSigner();
   }
 
