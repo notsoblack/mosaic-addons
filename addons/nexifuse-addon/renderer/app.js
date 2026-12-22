@@ -18,6 +18,7 @@
     nxfServers: [],
     bindings: new Map(),
     receipts: [],
+    lastAccessCompanion: null,
   };
 
   // ---------------------------------------------------------------------------
@@ -148,6 +149,9 @@
     const did = $("signDid").value.trim();
     if (!companion) throw new Error("Pick a companion first.");
     if (!server || !did) throw new Error(`Choose the server and the expected signer DID for ${companion.name}.`);
+    if (!state.nxfServers.includes(server)) {
+      throw new Error(`This companion's identity server (${server}) is not connected. Nothing was sent.`);
+    }
     refuseShared(companion, { server, did });
     return { server, did };
   }
@@ -205,10 +209,29 @@
     clearAnswers(); // they were for the companion picked before
   }
 
-  // Choosing "choose a server" frees this companion's server and DID for another one.
+  // Picking a server binds it to this companion; the empty option frees it.
   async function onServerChange() {
     clearAnswers();
-    if ($("signServer").value || !state.bindings.delete($("companion").value)) return;
+    const companionId = $("companion").value;
+    const server = $("signServer").value;
+    const taken = [...state.bindings.entries()].find(
+      ([id, signer]) => id !== companionId && server && signer && signer.server === server,
+    );
+    if (taken) {
+      const other = state.agents.find((agent) => String(agent.id) === taken[0]);
+      toast(`${other ? other.name : taken[0]} already signs with that server.`, "error");
+      $("signServer").value = (state.bindings.get(companionId) || {}).server || "";
+      return;
+    }
+    if (server) {
+      const did = $("signDid").value.trim();
+      if (did) {
+        state.bindings.set(companionId, { server, did });
+        await saveBindings();
+      }
+      return;
+    }
+    if (!state.bindings.delete(companionId)) return;
     $("signDid").value = "";
     await saveBindings();
   }
@@ -275,9 +298,13 @@
       const label = agent.model ? `${agent.name} · ${agent.model}` : agent.name;
       select.append(h("option", { value: String(agent.id) }, label));
     }
+    const saved = state.bindings.get($("companion").value);
     $("signServer").replaceChildren(
-      h("option", { value: "" }, "choose a server"),
+      h("option", { value: "" }, "Pick an identity"),
       ...state.nxfServers.map((id) => h("option", { value: id }, id)),
+      ...(saved && saved.server && !state.nxfServers.includes(saved.server)
+        ? [h("option", { value: saved.server }, `${saved.server} (not connected)`)]
+        : []),
     );
     showSigner();
   }
@@ -635,6 +662,7 @@
     });
     if (!result || !result.attestation) throw new Error("The NexiFuse server returned no attestation.");
     await checkSigner(result.attestation, signer, delegation.companion);
+    state.lastAccessCompanion = delegation.companion;
 
     if (pickedCompanion() === delegation.companion) renderHandle(result.recordHandle);
     addReceipt({
@@ -685,6 +713,10 @@
     if (!Number.isInteger(drawId) || drawId <= 0) throw new Error("Draw ID must be a positive integer.");
     if (!/^(kc|sha256):[0-9a-f]{64}$/.test(inputsHash)) {
       throw new Error("Inputs commitment must look like kc:<64 hex> or sha256:<64 hex>.");
+    }
+    const picked = pickedCompanion();
+    if (!picked || !state.lastAccessCompanion || picked.id !== state.lastAccessCompanion.id) {
+      throw new Error("The picked companion has not requested access yet. Request access first, then attest.");
     }
 
     const companion = pickedCompanion();
