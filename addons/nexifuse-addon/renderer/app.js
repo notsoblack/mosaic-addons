@@ -18,7 +18,6 @@
     nxfServers: [],
     bindings: new Map(),
     receipts: [],
-    lastAccessCompanion: null,
   };
 
   // ---------------------------------------------------------------------------
@@ -662,7 +661,6 @@
     });
     if (!result || !result.attestation) throw new Error("The NexiFuse server returned no attestation.");
     await checkSigner(result.attestation, signer, delegation.companion);
-    state.lastAccessCompanion = delegation.companion;
 
     if (pickedCompanion() === delegation.companion) renderHandle(result.recordHandle);
     addReceipt({
@@ -713,10 +711,6 @@
     if (!Number.isInteger(drawId) || drawId <= 0) throw new Error("Draw ID must be a positive integer.");
     if (!/^(kc|sha256):[0-9a-f]{64}$/.test(inputsHash)) {
       throw new Error("Inputs commitment must look like kc:<64 hex> or sha256:<64 hex>.");
-    }
-    const picked = pickedCompanion();
-    if (!picked || !state.lastAccessCompanion || picked.id !== state.lastAccessCompanion.id) {
-      throw new Error("The picked companion has not requested access yet. Request access first, then attest.");
     }
 
     const companion = pickedCompanion();
